@@ -7,90 +7,62 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.OptionalDouble;
 import java.util.Properties;
+import java.util.function.Consumer;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
-import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.Minecraft;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
-import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.ItemLore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class AhProfit implements ClientModInitializer {
     private static final Logger LOG = LoggerFactory.getLogger("ahprofit");
 
-    private static final int MIN_OFFERS = 3;
-
-    private record Price(double value, int offers, int screen, long time) {
-        boolean safe() {
-            return offers >= MIN_OFFERS;
-        }
-    }
-
-    private final Map<String, Price> ah = new HashMap<>();      // typischer Preis der billigsten Angebote
-    private final Map<String, Price> order = new HashMap<>();   // typischer Preis der hoechsten Orders
     private final Properties config = new Properties();
-    private boolean debug;
+    private Map<String, Market.Row> prices = Map.of();
+    private long loadedAt;
+    private boolean loading;
+
+    private record Deal(String id, double cost, double sell, double profit, long sold) {}
 
     @Override
     public void onInitializeClient() {
         loadConfig();
 
-        ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
-            if (screen instanceof AbstractContainerScreen<?> container) {
-                int[] ticks = {0};
-                ScreenEvents.afterTick(screen).register(s -> {
-                    // Server fuellt das Menue verzoegert, darum regelmaessig neu lesen
-                    if (++ticks[0] % 10 == 0) readByTitle(container);
-                });
-            }
-        });
-
         ItemTooltipCallback.EVENT.register((stack, context, type, lines) -> {
             if (isSpecial(stack)) return;
-            String id = id(stack);
-            Price a = fresh(ah.get(id));
-            Price o = fresh(order.get(id));
-            if (a != null) lines.add(Component.literal("§7AH: §f" + money(a.value) + " /Stk" + warning(a)));
-            if (o != null) lines.add(Component.literal("§7Order: §f" + money(o.value) + " /Stk" + warning(o)));
-            if (a != null && o != null) {
-                lines.add(Component.literal("§7Order → AH: " + signed(flip(a.value, o.value))));
-                lines.add(Component.literal("§7AH → Order: " + signed(reverse(a.value, o.value))));
+            Market.Row row = prices.get(BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath());
+            if (row == null) return;
+            lines.add(Component.literal("§7Verkauft zu: §f" + money(row.sold()) + " §7(gestern " + row.soldYesterday() + " Stk)"));
+            lines.add(Component.literal("§7Angebote ab: §f" + money(row.offer()) + " §7Orders bis: §f" + money(row.order())));
+            if (sellPrice(row) > 0 && row.order() > 0) {
+                lines.add(Component.literal("§7Order → AH: " + signed(profit(row)) + " §7/Stk"));
             }
         });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registries) -> dispatcher.register(
             ClientCommands.literal("ahp")
+                .executes(c -> {
+                    show(text -> c.getSource().sendFeedback(Component.literal(text)));
+                    return 1;
+                })
                 .then(ClientCommands.literal("top").executes(c -> {
-                    List<String> rows = top();
-                    if (rows.isEmpty()) rows = List.of("Noch keine sicheren Daten. Oeffne /ah und /order fuer dasselbe Item (je mind. 3 Angebote).");
-                    rows.forEach(r -> c.getSource().sendFeedback(Component.literal(r)));
+                    show(text -> c.getSource().sendFeedback(Component.literal(text)));
                     return 1;
                 }))
-                .then(ClientCommands.literal("clear").executes(c -> {
-                    ah.clear();
-                    order.clear();
-                    c.getSource().sendFeedback(Component.literal("Preise geloescht."));
-                    return 1;
-                }))
-                .then(ClientCommands.literal("debug").executes(c -> {
-                    debug = !debug;
-                    c.getSource().sendFeedback(Component.literal("Debug " + (debug ? "an (siehe latest.log)" : "aus")));
+                .then(ClientCommands.literal("update").executes(c -> {
+                    load(text -> c.getSource().sendFeedback(Component.literal(text)), false);
                     return 1;
                 }))
                 .then(ClientCommands.literal("reload").executes(c -> {
@@ -100,88 +72,68 @@ public class AhProfit implements ClientModInitializer {
                 }))));
     }
 
-    private void readByTitle(AbstractContainerScreen<?> screen) {
-        String title = screen.getTitle().getString().toLowerCase(Locale.ROOT);
-        boolean isOrder = title.matches(config.getProperty("orderTitle"));
-        boolean isAh = !isOrder && title.matches(config.getProperty("ahTitle"));
-        if (debug) LOG.info("Menue-Titel: '{}' (order={}, ah={})", title, isOrder, isAh);
-        if (isOrder || isAh) read(screen, isAh);
+    /** Zeigt die Top 10, laedt vorher neu wenn die Preise alt sind. */
+    private void show(Consumer<String> chat) {
+        long maxAge = (long) (number("maxAgeMinutes") * 60_000);
+        if (System.currentTimeMillis() - loadedAt > maxAge) load(chat, true);
+        else top().forEach(chat);
     }
 
-    private void read(AbstractContainerScreen<?> screen, boolean isAh) {
-        Map<String, List<Double>> seen = new HashMap<>();
-        for (Slot slot : screen.getMenu().slots) {
-            if (slot.container instanceof Inventory) continue;   // eigenes Inventar
-            ItemStack stack = slot.getItem();
-            if (stack.isEmpty() || isSpecial(stack)) continue;
-
-            ItemLore lore = stack.get(DataComponents.LORE);
-            if (lore == null) continue;
-            List<String> lines = lore.lines().stream().map(Component::getString).toList();
-            if (debug) LOG.info("{} x{}: {}", id(stack), stack.getCount(), lines);
-
-            OptionalDouble found = PriceParser.find(lines);
-            if (found.isEmpty()) continue;
-            double price = found.getAsDouble();
-            boolean perStack = Boolean.parseBoolean(config.getProperty(isAh ? "ahPriceIsPerStack" : "orderPriceIsPerStack"));
-            if (perStack) price /= stack.getCount();
-            seen.computeIfAbsent(id(stack), k -> new ArrayList<>()).add(price);
+    private void load(Consumer<String> chat, boolean thenShow) {
+        if (loading) {
+            chat.accept("Preise werden noch geladen...");
+            return;
         }
+        loading = true;
+        chat.accept("Lade Marktpreise (ca. 20 Sekunden)...");
+        Thread thread = new Thread(() -> {
+            try {
+                Map<String, Market.Row> result = Market.download();
+                Minecraft.getInstance().execute(() -> {
+                    prices = result;
+                    loadedAt = System.currentTimeMillis();
+                    loading = false;
+                    chat.accept(result.size() + " Preise geladen.");
+                    if (thenShow) top().forEach(chat);
+                });
+            } catch (Exception e) {
+                LOG.warn("Markt nicht geladen", e);
+                Minecraft.getInstance().execute(() -> {
+                    loading = false;
+                    chat.accept("§cMarkt nicht erreichbar: " + e.getMessage());
+                });
+            }
+        }, "ahprofit-market");
+        thread.setDaemon(true);
+        thread.start();
+    }
 
-        Map<String, Price> map = isAh ? ah : order;
-        int screenId = System.identityHashCode(screen);
-        long now = System.currentTimeMillis();
-        seen.forEach((id, prices) -> {
-            prices.sort(isAh ? Comparator.<Double>naturalOrder() : Comparator.<Double>reverseOrder());
-            // Zweitbester Preis = Median der besten 3, ein einzelner Ausreisser zaehlt nicht
-            Price next = new Price(prices.get(Math.min(1, prices.size() - 1)), prices.size(), screenId, now);
-            Price old = fresh(map.get(id));
-            // Neu geoeffnetes Menue ersetzt alte Preise; beim Blaettern bleibt der beste
-            boolean replace = old == null || old.screen != screenId || (next.safe() && !old.safe())
-                || (next.safe() == old.safe() && (isAh ? next.value <= old.value : next.value >= old.value));
-            if (replace) map.put(id, next);
-        });
+    /** Vorsichtig: der kleinere Wert aus echtem Verkaufspreis und billigstem Angebot. */
+    private static double sellPrice(Market.Row row) {
+        if (row.sold() <= 0) return -1;
+        return row.offer() > 0 ? Math.min(row.sold(), row.offer()) : row.sold();
     }
 
     /** Per Order einkaufen (inkl. Erstellgebuehr), auf /ah verkaufen (Einstellgebuehr + Steuer). */
-    private double flip(double ahPrice, double orderPrice) {
-        double income = ahPrice * (1 - percent("ahListingFeePercent") - tax("ahTaxTiers", ahPrice));
-        return income - orderPrice * (1 + percent("orderCreateFeePercent"));
-    }
-
-    /** Auf /ah kaufen, in eine Order liefern (Liefersteuer). */
-    private double reverse(double ahPrice, double orderPrice) {
-        return orderPrice * (1 - tax("orderTaxTiers", orderPrice)) - ahPrice;
-    }
-
-    private double tax(String key, double amount) {
-        return TaxTable.percent(config.getProperty(key), amount) / 100.0;
+    private double profit(Market.Row row) {
+        double sell = sellPrice(row);
+        double tax = TaxTable.percent(config.getProperty("ahTaxTiers"), sell);
+        return sell * (1 - (number("ahListingFeePercent") + tax) / 100) - row.order() * (1 + number("orderCreateFeePercent") / 100);
     }
 
     private List<String> top() {
-        List<Map.Entry<String, Double>> profits = new ArrayList<>();
-        ah.forEach((id, a) -> {
-            Price o = order.get(id);
-            if (fresh(a) != null && fresh(o) != null && a.safe() && o.safe()) profits.add(Map.entry(id, flip(a.value, o.value)));
+        List<Deal> deals = new ArrayList<>();
+        prices.forEach((id, row) -> {
+            if (row.order() <= 0 || sellPrice(row) <= 0 || row.soldYesterday() < number("minSoldYesterday")) return;
+            if (row.order() > number("maxBuyPrice")) return;
+            double profit = profit(row);
+            if (profit > 0) deals.add(new Deal(id, row.order(), sellPrice(row), profit, row.soldYesterday()));
         });
-        profits.sort(Map.Entry.comparingByValue(Comparator.reverseOrder()));
-        return profits.stream().limit(10).map(e -> "§7" + e.getKey().replace("minecraft:", "")
-            + "§7: Order " + money(order.get(e.getKey()).value)
-            + " → AH " + money(ah.get(e.getKey()).value)
-            + " = " + signed(e.getValue()) + "§7 /Stk").toList();
-    }
-
-    private static String warning(Price p) {
-        return p.safe() ? "" : " §e(unsicher: nur " + p.offers + ")";
-    }
-
-    private Price fresh(Price p) {
-        double minutes = Double.parseDouble(config.getProperty("maxAgeMinutes"));
-        return p != null && System.currentTimeMillis() - p.time < minutes * 60_000 ? p : null;
-    }
-
-    private double percent(String key) {
-        return Double.parseDouble(config.getProperty(key)) / 100.0;
+        // Gewinn mal Verkaufszahl: lohnend UND gefragt
+        deals.sort(Comparator.comparingDouble((Deal d) -> d.profit * d.sold).reversed());
+        if (deals.isEmpty()) return List.of("Gerade kein Item mit Gewinn.");
+        return deals.stream().limit(10).map(d -> "§f" + d.id + "§7: Order " + money(d.cost) + " → AH " + money(d.sell)
+            + " = " + signed(d.profit) + " §7(" + d.sold + " verkauft)").toList();
     }
 
     /** Verzauberte, beschaedigte und befuellbare Items sind nicht vergleichbar. */
@@ -190,28 +142,25 @@ public class AhProfit implements ClientModInitializer {
             || stack.has(DataComponents.STORED_ENCHANTMENTS) || stack.has(DataComponents.CONTAINER);
     }
 
-    private static String id(ItemStack stack) {
-        return BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-    }
-
     private static String money(double v) {
-        return String.format(Locale.GERMANY, "%,.2f $", v);
+        return v < 0 ? "-" : String.format(Locale.GERMANY, "%,.0f $", v);
     }
 
     private static String signed(double v) {
-        return (v > 0 ? "§a+" : "§c") + money(v);
+        return (v > 0 ? "§a+" : "§c") + String.format(Locale.GERMANY, "%,.0f $", v);
+    }
+
+    private double number(String key) {
+        return Double.parseDouble(config.getProperty(key));
     }
 
     private void loadConfig() {
-        config.setProperty("ahTitle", ".*(auktion|auction|\\bah\\b).*");
-        config.setProperty("orderTitle", ".*(order|auftr).*");
-        config.setProperty("ahPriceIsPerStack", "true");
-        config.setProperty("orderPriceIsPerStack", "false");
         // Steuerstufen: "bisBetrag:Prozent,...", "*" = alles darueber
         config.setProperty("ahListingFeePercent", "1");
         config.setProperty("ahTaxTiers", "10000:1,*:1");
         config.setProperty("orderCreateFeePercent", "0");
-        config.setProperty("orderTaxTiers", "*:0");
+        config.setProperty("minSoldYesterday", "50");
+        config.setProperty("maxBuyPrice", "1000000000000");
         config.setProperty("maxAgeMinutes", "30");
         Path file = FabricLoader.getInstance().getConfigDir().resolve("ahprofit.properties");
         try {
