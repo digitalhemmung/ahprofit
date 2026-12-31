@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "ahprofit",
+  "version": "1.0.0",
+  "name": "AH Profit",
+  "description": "Vergleicht /ah- und /order-Preise aus selbst geoeffneten Menues.",
+  "environment": "client",
+  "entrypoints": { "client": ["de.ahprofit.AhProfit"] },
+  "depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.4", "java": ">=25", "fabric-api": "*" }
+}
